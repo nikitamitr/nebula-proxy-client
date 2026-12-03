@@ -80,8 +80,31 @@ if [[ "${OCTET}" -lt 2 || "${OCTET}" -gt 254 ]]; then
   exit 2
 fi
 
-DELETE_URL="http://${LIGHTHOUSE_NEBULA_IP}:${LIGHTHOUSE_API_PORT}/admin/delete/ip/${OCTET}"
-HEALTH_URL="http://${LIGHTHOUSE_NEBULA_IP}:${LIGHTHOUSE_API_PORT}/healthz"
+# ----------------------------
+# Determine this node's FULL mesh IP
+# ----------------------------
+# A bare octet is ambiguous on the proxy mesh: proxies are spread across
+# 10.100.2.x through 10.100.10.x, so 10.100.2.17 and 10.100.3.17 share the same
+# last octet. Deleting by octet alone therefore cannot identify a proxy node.
+NODE_IP="${ASSIGNED_NEBULA_IP:-}"
+if [[ -z "${NODE_IP}" ]] && command -v ip >/dev/null 2>&1; then
+  NODE_IP="$(ip -4 addr show dev neb_prox 2>/dev/null | awk '/inet /{print $2}' \
+    | head -n 1 | cut -d/ -f1 || true)"
+fi
+
+API_BASE="http://${LIGHTHOUSE_NEBULA_IP}:${LIGHTHOUSE_API_PORT}"
+HEALTH_URL="${API_BASE}/healthz"
+
+# Pick the delete endpoint that matches the mesh this node actually lives on.
+# The main-mesh endpoint is keyed by last octet and resolves internally to
+# 10.43.0.<octet>, so calling it from a proxy node targets an unrelated node.
+if [[ "${NODE_IP}" == 10.100.* ]]; then
+  DELETE_KIND="proxy"
+  DELETE_URL="${API_BASE}/proxy/admin/delete/ip/${NODE_IP}"
+else
+  DELETE_KIND="main"
+  DELETE_URL="${API_BASE}/admin/delete/ip/${OCTET}"
+fi
 
 echo "[*] Verifying lighthouse API reachable over Nebula: ${HEALTH_URL}"
 set +e
@@ -99,8 +122,13 @@ else
 fi
 
 echo
-echo "[*] Attempting server-side delete for octet=${OCTET} via:"
+echo "[*] Attempting server-side delete (${DELETE_KIND} mesh) for ip=${NODE_IP:-unknown} via:"
 echo "    ${DELETE_URL}"
+if [[ "${DELETE_KIND}" == "main" ]]; then
+  echo "[!] NOTE: the main-mesh endpoint is keyed by LAST OCTET and resolves to"
+  echo "    10.43.0.${OCTET}, which is almost certainly not this node. The main-mesh"
+  echo "    secrets are also absent from a proxy conf, so 401/403 is expected."
+fi
 
 set +e
 delete_out="$(
@@ -116,6 +144,12 @@ if [[ ${delete_rc} -ne 0 ]]; then
   echo "[!] Server delete call failed (continuing with local cleanup)."
   echo "    curl output:"
   echo "${delete_out}"
+  case "${delete_out}" in
+    *"401"*) echo "    401 = this conf's SECRET1/SECRET2 are not the main-mesh enroller secrets." ;;
+    *"403"*) echo "    403 = this endpoint only accepts callers on the main 10.43 mesh." ;;
+    *"404"*) echo "    404 = lighthouse does not have this route yet (needs a newer server build)." ;;
+  esac
+  echo "    The server-side row was NOT removed; local cleanup continues below."
 else
   echo "[+] Server delete response:"
   echo "${delete_out}"
@@ -142,24 +176,35 @@ done
 
 echo
 echo "[*] Killing any remaining nebula processes ..."
-# Broad match: kill any process whose command contains '/nebula ' or ends with '/nebula'
-sudo pkill -f '(^|/)(nebula)(\s|$)' 2>/dev/null || true
-sudo pkill -f 'nebula -config' 2>/dev/null || true
+# Match the daemon by EXECUTABLE NAME, never by command-line substring.
+#
+# The previous `ps aux | grep -i '[n]ebula'` also matched THIS script's own command
+# line (the filename contains "nebula"), so the script collected its own PID and
+# SIGKILLed itself here -- it printed "Killed" and never reached the PKI removal
+# further down, leaving the node fully enrolled. `comm` is the process name only,
+# so shells, editors and scripts that merely mention nebula can never match.
+nebula_pids() {
+  ps -eo pid=,comm= 2>/dev/null | awk '$2 == "nebula" {print $1}' || true
+}
+
+pids="$(nebula_pids)"
+if [[ -n "${pids}" ]]; then
+  echo "    - SIGTERM: $(printf '%s' "${pids}" | tr '\n' ' ')"
+  # shellcheck disable=SC2086
+  sudo kill -TERM ${pids} 2>/dev/null || true
+fi
 
 echo "[*] Waiting briefly for processes to exit ..."
-sleep 1
+sleep 2
 
-if ps aux | grep -i '[n]ebula' >/dev/null 2>&1; then
-  echo "[!] Nebula process still appears to be running. Showing matches:"
-  ps aux | grep -i '[n]ebula' || true
+pids="$(nebula_pids)"
+if [[ -n "${pids}" ]]; then
+  echo "[!] Nebula daemon still appears to be running. Showing matches:"
+  ps -eo pid=,ppid=,comm=,args= 2>/dev/null | awk '$3 == "nebula"' || true
   echo
   echo "[*] Attempting SIGKILL on remaining nebula processes ..."
-  # Extract PIDs from any remaining matches and kill -9
-  pids="$(ps aux | grep -i '[n]ebula' | awk '{print $2}' | tr '\n' ' ' || true)"
-  if [[ -n "${pids}" ]]; then
-    # shellcheck disable=SC2086
-    sudo kill -9 ${pids} 2>/dev/null || true
-  fi
+  # shellcheck disable=SC2086
+  sudo kill -9 ${pids} 2>/dev/null || true
 fi
 
 echo
