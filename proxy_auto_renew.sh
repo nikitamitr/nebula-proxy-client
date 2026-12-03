@@ -16,50 +16,87 @@ set -a
 source "${CONF_FILE}"
 set +a
 
-NEBULA_DIR="/etc/nebula_proxy"
-PKI_DIR="${NEBULA_DIR}/pki"
-HOST_CRT="${PKI_DIR}/host.crt"
-NEBULA_CERT_BIN="${NEBULA_CERT_BIN:-/etc/nebula/nebula-cert}"
+NEBULA_DIR="${NEBULA_DIR:-/etc/nebula_proxy}"
+PKI_DIR="${PKI_DIR:-${NEBULA_DIR}/pki}"
+HOST_CRT="${HOST_CRT:-${PKI_DIR}/host.crt}"
+RENEW_THRESHOLD_DAYS="${RENEW_THRESHOLD_DAYS:-7}"
 
 if [[ ! -f "${HOST_CRT}" ]]; then
   echo "[!] Host certificate not found at ${HOST_CRT}"
   exit 2
 fi
 
-if [[ ! -x "${NEBULA_CERT_BIN}" ]]; then
-  echo "[!] nebula-cert not found at ${NEBULA_CERT_BIN}"
-  exit 2
+# nebula-cert 1.9.x cannot read v2 certificates, and a node may carry binaries
+# from more than one nebula install. Try each candidate until one parses.
+CERT_JSON=""
+CERT_BIN=""
+for candidate in "${NEBULA_CERT_BIN:-}" /etc/nebula_proxy/nebula-cert /usr/local/bin/nebula-cert /etc/nebula/nebula-cert; do
+  [[ -n "${candidate}" && -x "${candidate}" ]] || continue
+  if out="$("${candidate}" print -json -path "${HOST_CRT}" 2>/dev/null)" && [[ -n "${out}" ]]; then
+    CERT_JSON="${out}"
+    CERT_BIN="${candidate}"
+    break
+  fi
+done
+
+if [[ -z "${CERT_JSON}" ]]; then
+  echo "[!] Failed to parse ${HOST_CRT} with any known nebula-cert binary"
+  exit 3
 fi
 
-# Parse certificate expiry
-CERT_JSON="$("${NEBULA_CERT_BIN}" print -json -path "${HOST_CRT}" 2>/dev/null)" || {
-  echo "[!] Failed to parse certificate"
-  exit 3
-}
+# nebula-cert output shape varies by version:
+#   1.9.x  -> {"details": {"ips": [...]}, ...}        flat object, v1 certs
+#   1.10.x -> [{"details": {"networks": [...]}, ...}] list wrapper, v2 certs
+# The expiry lives under details; accept a top-level copy as a fallback.
+EXPIRY_INFO="$(printf '%s' "${CERT_JSON}" | python3 -c '
+import datetime
+import json
+import sys
 
-NOT_AFTER="$(printf '%s' "${CERT_JSON}" | python3 -c '
-import json, sys
-data = json.load(sys.stdin)
-# Handle both list and object output formats
-if isinstance(data, list):
-    data = data[0]
-print(data.get("NotAfter", ""))
+raw = json.load(sys.stdin)
+if isinstance(raw, list):
+    raw = raw[0] if raw else {}
+
+details = raw.get("details")
+if not isinstance(details, dict):
+    details = raw
+
+def pick(container, key):
+    for name in (key, key.lower(), key.upper()):
+        value = container.get(name)
+        if value is not None:
+            return value
+    return None
+
+not_after = pick(details, "notAfter") or pick(raw, "notAfter")
+if not isinstance(not_after, str) or not not_after.strip():
+    print("")
+    sys.exit(0)
+
+text = not_after.strip().replace("Z", "+00:00")
+try:
+    expiry = datetime.datetime.fromisoformat(text)
+except ValueError:
+    print("")
+    sys.exit(0)
+
+if expiry.tzinfo is None:
+    expiry = expiry.replace(tzinfo=datetime.timezone.utc)
+
+now = datetime.datetime.now(datetime.timezone.utc)
+days = int((expiry - now).total_seconds() // 86400)
+print("%s %d" % (not_after.strip(), days))
 ')"
 
-if [[ -z "${NOT_AFTER}" || "${NOT_AFTER}" == "None" ]]; then
-  echo "[!] Could not determine certificate expiry"
+if [[ -z "${EXPIRY_INFO}" ]]; then
+  echo "[!] Could not determine certificate expiry (unrecognised nebula-cert output)"
   exit 3
 fi
 
-# Calculate days until expiry
-NOW_EPOCH="$(date +%s)"
-EXPIRY_EPOCH="$(date -d "${NOT_AFTER}" +%s 2>/dev/null)" || {
-  echo "[!] Failed to parse expiry date: ${NOT_AFTER}"
-  exit 3
-}
+NOT_AFTER="${EXPIRY_INFO% *}"
+DAYS_LEFT="${EXPIRY_INFO##* }"
 
-DAYS_LEFT=$(( (EXPIRY_EPOCH - NOW_EPOCH) / 86400 ))
-
+echo "[*] Using ${CERT_BIN}"
 echo "[*] Certificate expires: ${NOT_AFTER} (${DAYS_LEFT} days left)"
 
 if [[ ${DAYS_LEFT} -le 0 ]]; then
@@ -67,12 +104,12 @@ if [[ ${DAYS_LEFT} -le 0 ]]; then
   exit 4
 fi
 
-if [[ ${DAYS_LEFT} -ge 7 ]]; then
-  echo "[+] Certificate is still valid for ${DAYS_LEFT} days — no renewal needed."
+if [[ ${DAYS_LEFT} -ge ${RENEW_THRESHOLD_DAYS} ]]; then
+  echo "[+] Certificate is still valid for ${DAYS_LEFT} days - no renewal needed."
   exit 0
 fi
 
-echo "[*] Certificate expires in ${DAYS_LEFT} days (< 7) — triggering auto-renewal..."
+echo "[*] Certificate expires in ${DAYS_LEFT} days (< ${RENEW_THRESHOLD_DAYS}) - triggering auto-renewal..."
 
 RENEW_SCRIPT="$(dirname "$(readlink -f "$0")")/renew_and_reload_nebula.sh"
 if [[ ! -f "${RENEW_SCRIPT}" ]]; then
