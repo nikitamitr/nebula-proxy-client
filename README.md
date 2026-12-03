@@ -89,6 +89,8 @@ chmod 600 nebula-enroll.conf
    - also keeps `<octet>.crt` + `<octet>.key` (example: `111.crt` / `111.key`)
 4. Writes `/etc/nebula/config.yaml` (static host map + lighthouse config).
 5. Writes `/etc/systemd/system/nebula.service`, enables and starts it.
+6. For `proxy+ssh` / `open+ssh` only: installs `openssh-server`, enables `sshd`,
+   and appends `id_proxy_access_key.pub` to **`/root/.ssh/authorized_keys`**.
 
 ### Run
 ```bash
@@ -100,6 +102,37 @@ chmod 600 nebula-enroll.conf
 ip -4 addr show dev nebula1
 systemctl status nebula.service --no-pager
 ```
+
+### SSH access (`proxy+ssh` / `open+ssh`)
+
+The installer grants key-based SSH to **`root` only** and **never sets a
+password** on any account. Both facts are intentional, but they are the two
+most common sources of "I can't log in" confusion.
+
+```bash
+ssh -i ~/.ssh/id_proxy_access_key root@<node-nebula-ip>
+```
+
+- **User must be `root`.** Logging in as your local username (the default when
+  `ssh <ip>` is run with no `user@`) will always fail.
+- **`-i` is required.** The key is not named in `~/.ssh/config`, so it is not
+  offered by default.
+- **A passphrase prompt means you are on the right track.** `id_proxy_access_key`
+  is passphrase-protected so the private key is not usable if the repo copy ever
+  leaks. Type the passphrase you chose when the key was generated.
+- **`Permission denied (publickey,password)`** means sshd is reachable but
+  rejected the key — check you passed `root@` and the correct `-i` path.
+
+> The installer appends (`tee -a`) rather than replaces, so re-running it on an
+> already-enrolled node installs the *current* repo key **in addition to** any
+> earlier key. That makes key rotation non-destructive: ship the new `.pub`,
+> re-run the installer (or append the key by hand), confirm login works with the
+> new key, then remove the stale line from `/root/.ssh/authorized_keys`.
+
+> There is no password to recover. If the passphrase for
+> `id_proxy_access_key` is lost, generate a new key pair
+> (`ssh-keygen -t ed25519 -f ~/.ssh/id_proxy_access_key -C "proxy-access-key"`),
+> commit the new `.pub` here, and re-key the nodes.
 
 ---
 
